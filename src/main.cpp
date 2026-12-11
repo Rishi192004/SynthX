@@ -12,6 +12,10 @@
 #include <malloc.h>
 #endif
 
+#include "aig/aig_converter.h"
+#include "aig/aig_ir.h"
+#include "aig/aig_optimizer.h"
+#include "aig/aig_stats.h"
 #include "elaborate.h"
 #include "flow.h"
 #include "sim.h"
@@ -29,6 +33,7 @@ const char* kUsage = R"(usage: lfc [options] <file.sv>...
   --no-regions        optimize the whole graph as one unit
   --no-balance        skip depth balancing
   --no-sweep          skip functional sweeping
+  --aig               experimental: convert to AIG, optimize, and report stats
   --sweep-support K   max inputs for an exact sweep check (default 10)
   --skip P1,P2        leave passes out (constprop, simplify, strash, dce,
                       balance, sweep), handy for finding which one broke something
@@ -46,7 +51,7 @@ struct Args {
   std::vector<std::string> files;
   std::string top, out, dot, json;
   int threads = 0;
-  bool opt = true, dump = false, verify = false, stats = false, profile = false;
+  bool opt = true, dump = false, verify = false, stats = false, profile = false, aig = false;
   FlowOptions flow;
 };
 
@@ -68,6 +73,7 @@ Args parse_args(int argc, char** argv) {
     else if (s == "--no-regions") a.flow.regions = false;
     else if (s == "--no-balance") a.flow.passes.balance = false;
     else if (s == "--no-sweep") a.flow.passes.sweep = false;
+    else if (s == "--aig") a.aig = true;
     else if (s == "--sweep-support") a.flow.passes.sweep_support = std::atoi(next().c_str());
     else if (s == "--skip") {
       std::stringstream ss(next());
@@ -161,6 +167,48 @@ int main(int argc, char** argv) {
     timed("elaborate", [&] { elab = elaborate(*top); });
     verify(elab);
     Qor before = measure(elab);
+
+    if (args.aig) {
+      aig::AigGraph aig_g;
+      timed("aig_convert", [&] { aig_g = aig::to_aig(elab); });
+      aig::verify_aig(aig_g);
+      aig::AigStats aig_before = aig::measure_aig(aig_g);
+
+      aig::AigOptOptions aig_opts;
+      aig_opts.balance = args.flow.passes.balance;
+      aig_opts.sweep = args.flow.passes.sweep;
+      aig_opts.sweep_support = args.flow.passes.sweep_support;
+      aig_opts.verify_each = args.flow.passes.verify_each;
+      std::vector<aig::AigPassLog> aig_log;
+      if (args.opt) timed("aig_optimize", [&] { aig::optimize_aig(aig_g, aig_opts, &aig_log); });
+      aig::verify_aig(aig_g);
+      aig::AigStats aig_after = aig::measure_aig(aig_g);
+
+      aig::AigEquivResult aig_eq;
+      if (args.verify) timed("aig_verify", [&] { aig_eq = aig::check_aig_vs_graph(elab, aig_g); });
+      if (!args.out.empty()) timed("write", [&] { write_file(args.out, write_verilog(aig::from_aig(aig_g))); });
+      if (!args.dot.empty()) write_file(args.dot, write_dot(aig::from_aig(aig_g)));
+      if (args.dump) std::cout << aig::dump_aig(aig_g);
+
+      if (args.stats) {
+        std::cout << aig::format_aig_stats(top->name, aig_before, aig_after);
+        for (const auto& p : aig_log)
+          std::printf("    %-12s removed %8ld ands (%d runs)\n", p.name.c_str(), p.ands_removed, p.runs);
+      }
+      if (args.profile) {
+        std::printf("profile (aig):\n");
+        for (const auto& s : stages) std::printf("  %-14s %9.2f ms\n", s.name.c_str(), s.ms);
+      }
+      if (args.verify) {
+        std::printf("verify (aig): %s (%s, %llu patterns)\n", aig_eq.equal ? "equivalent" : "MISMATCH",
+                    aig_eq.exhaustive ? "exhaustive" : "random", (unsigned long long)aig_eq.patterns);
+        if (!aig_eq.equal) {
+          std::printf("  %s\n", aig_eq.detail.c_str());
+          return 2;
+        }
+      }
+      return 0;
+    }
 
     Graph opt;
     FlowStats fs;

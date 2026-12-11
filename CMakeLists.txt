@@ -30,8 +30,17 @@ add_library(logicforge
 target_include_directories(logicforge PUBLIC src)
 target_link_libraries(logicforge PUBLIC Threads::Threads)
 
+add_library(logicforge_aig
+  src/aig/aig_ir.cpp
+  src/aig/aig_builder.cpp
+  src/aig/aig_converter.cpp
+  src/aig/aig_optimizer.cpp
+  src/aig/aig_stats.cpp)
+target_include_directories(logicforge_aig PUBLIC src)
+target_link_libraries(logicforge_aig PUBLIC logicforge)
+
 add_executable(lfc src/main.cpp)
-target_link_libraries(lfc PRIVATE logicforge)
+target_link_libraries(lfc PRIVATE logicforge logicforge_aig)
 
 enable_testing()
 add_subdirectory(tests)

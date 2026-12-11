@@ -21,39 +21,39 @@
       └──────────┬──────────┘
                  │ Gate Graph IR (elab)  [src/ir.h, src/ir.cpp]
                  │
-        ┌────────┴────────────────────────┐
-        │                                 │
-        ▼                                 │
-┌───────────────────────┐                 │
-│  Region Partitioner   │ (src/flow.cpp)  │
-│  (Union-Find + Sort)  │                 │
-└──────────┬────────────┘                 │
-           │ live regions (biggest first) │
-           ▼                              │
-┌────────────────────────────────────┐    │
-│    Work-Stealing Thread Pool       │    │
-│  [Worker 0 Deque] [Worker 1 Deque] │    │ (src/pool.h)
-│  (pop front, steal back via mutex) │    │
-└──────────┬─────────────────────────┘    │
-           │ per-region sub-graphs        │
-           ▼                              │
-┌────────────────────────────────────┐    │
-│     Optimization Pass Pipeline     │    │ (src/passes.cpp,
-│  constprop -> simplify -> strash   │    │  src/builder.h)
-│  -> dce -> balance -> sweep        │    │
-└──────────┬─────────────────────────┘    │
-           │ RegionResult[]               │
-           ▼                              │
-┌────────────────────────────────────┐    │
-│  Deterministic Merge & Global DCE  │    │ (src/flow.cpp)
-│  (region-order StrashTable + dce)  │    │
-└──────────┬─────────────────────────┘    │
-           │ Gate Graph IR (opt)          │
-           ├──────────────────────────────┤
-           │                              │
-           ▼                              ▼
-┌─────────────────────┐      ┌──────────────────────────┐
-│   Netlist Writers   │      │ Bit-Parallel Equivalence │
+        ┌────────┴────────────────────────┬──────────────────────────────┐
+        │ (default path)                  │                              │ (--aig experimental path)
+        ▼                                 │                              ▼
+┌───────────────────────┐                 │                    ┌──────────────────────┐
+│  Region Partitioner   │ (src/flow.cpp)  │                    │ AIG Adapter (to_aig) │ (src/aig/aig_converter.cpp)
+│  (Union-Find + Sort)  │                 │                    └──────────┬───────────┘
+└──────────┬────────────┘                 │                               │ AigGraph IR (src/aig/aig_ir.h)
+           │ live regions (biggest first) │                               ▼
+           ▼                              │                    ┌──────────────────────┐
+┌────────────────────────────────────┐    │                    │   AIG Optimizer      │ (src/aig/aig_optimizer.cpp)
+│    Work-Stealing Thread Pool       │    │                    │ aig_strash ->        │
+│  [Worker 0 Deque] [Worker 1 Deque] │    │ (src/pool.h)       │ aig_rewrite ->       │
+│  (pop front, steal back via mutex) │    │                    │ aig_dce ->           │
+└──────────┬─────────────────────────┘    │                    │ aig_balance ->       │
+           │ per-region sub-graphs        │                    │ aig_sweep            │
+           ▼                              │                    └──────────┬───────────┘
+┌────────────────────────────────────┐    │                               │ optimized AigGraph
+│     Optimization Pass Pipeline     │    │ (src/passes.cpp,              ├──────────────────────┐
+│  constprop -> simplify -> strash   │    │  src/builder.h)               ▼                      ▼
+│  -> dce -> balance -> sweep        │    │                    ┌──────────────────┐   ┌────────────────────┐
+└──────────┬─────────────────────────┘    │                    │    AIG Stats     │   │ AIG Adapter        │
+           │ RegionResult[]               │                    │ (aig_stats.cpp)  │   │ (from_aig)         │
+           ▼                              │                    └──────────────────┘   │ & check_aig_vs_    │
+┌────────────────────────────────────┐    │                                           │   graph (aig_ir)   │
+│  Deterministic Merge & Global DCE  │    │ (src/flow.cpp)                            └──────────┬─────────┘
+│  (region-order StrashTable + dce)  │    │                                                      │
+└──────────┬─────────────────────────┘    │                                                      │
+           │ Gate Graph IR (opt)          │                                                      │
+           ├──────────────────────────────┘                                                      │
+           │                                                                                     │
+           ▼                                                                                     ▼
+┌─────────────────────┐      ┌──────────────────────────┐                             [out.v / g.dot /
+│   Netlist Writers   │      │ Bit-Parallel Equivalence │                              AIG Stats / Verify]
 │ (Verilog / DOT /    │      │   Checker & Simulator    │
 │  JSON Stats)        │      │ (<=16 vars: exhaustive,  │
 │ (src/writer.cpp,    │      │  >16 vars: 16k random)   │
@@ -95,6 +95,21 @@
 9. **Netlist Writers** ([`src/writer.cpp`](src/writer.cpp), [`src/writer.h`](src/writer.h))
    The optimized `Graph` goes in, and `write_verilog()` or `write_dot()` walks the topological node vector using a flat `Names` lookup table indexed by node ID. Out comes a structural Verilog netlist (that `lfc` can parse back in) or a Graphviz `.dot` diagram.
 
+10. **AIG IR & Equivalence Checker** ([`src/aig/aig_ir.h`](src/aig/aig_ir.h), [`src/aig/aig_ir.cpp`](src/aig/aig_ir.cpp))
+    Inputs, flop Qs, and 2-input AND nodes go into `AigGraph` using bit-packed `Lit` edges where bit 0 is a free complement flag. Out come structural checks (`verify_aig`), human-readable dumps (`dump_aig`), and 64-way bit-parallel equivalence proofs (`check_aig_vs_graph`, `check_aig_equivalence`).
+
+11. **AIG Builder & Strashing** ([`src/aig/aig_builder.h`](src/aig/aig_builder.h), [`src/aig/aig_builder.cpp`](src/aig/aig_builder.cpp))
+    Candidate `Lit` operands go into `AigBuilder`, which folds constants/complements (`a & ~a = 0`), canonicalizes input order, and looks up `(in0, in1)` in an open-addressing `AigStrashTable`. Out comes a deduplicated `Lit`, or De Morgan-expanded `OR`, `XOR`, and `MUX` sub-graphs built strictly from ANDs and inverted edges.
+
+12. **AIG Converter (Adapter)** ([`src/aig/aig_converter.h`](src/aig/aig_converter.h), [`src/aig/aig_converter.cpp`](src/aig/aig_converter.cpp))
+    `to_aig()` takes the existing `lf::Graph` and translates every `Not`/`And`/`Or`/`Xor`/`Mux` gate in topological order into an `AigGraph`. `from_aig()` adapts an `AigGraph` back into an `lf::Graph` (materializing `Op::Not` only where needed) so existing Verilog and DOT writers work unchanged.
+
+13. **AIG Optimizer** ([`src/aig/aig_optimizer.h`](src/aig/aig_optimizer.h), [`src/aig/aig_optimizer.cpp`](src/aig/aig_optimizer.cpp))
+    An `AigGraph` goes into `optimize_aig()`, which runs up to 4 fixpoint loops of `aig_strash`, `aig_rewrite` (2-level algebraic + consensus), `aig_dce`, `aig_balance`, and complement-aware `aig_sweep`. Out comes a smaller, shallower `AigGraph` with identical Boolean behavior.
+
+14. **AIG Statistics** ([`src/aig/aig_stats.h`](src/aig/aig_stats.h), [`src/aig/aig_stats.cpp`](src/aig/aig_stats.cpp))
+    An `AigGraph` goes into `measure_aig()` and `aig_levels()`, which count AND nodes, inverted edges, flops, and critical-path AND depth. Out comes an `AigStats` summary formatted by `format_aig_stats()` for `--stats`.
+
 ---
 
 ## 3. Step-by-Step Execution Script (The "Life of a Request")
@@ -128,6 +143,13 @@ Suppose a user runs:
 7. **Equivalence Check & Output (`check_equivalence` in `src/sim.cpp`, `write_verilog` in `src/writer.cpp`)**:
    `check_equivalence(elab, opt)` maps matching input ports and flop Qs, simulates 64 patterns per `uint64_t` (`simulate()`), and compares all output ports and flop D-pins. Finally, `write_verilog(opt)` formats the netlist into `tiny_opt.v`, `main()` prints `--stats` and `verify: equivalent`, and exits `0`.
 
+### Experimental `--aig` Execution Path
+If the user passes `--aig` (e.g. `./lfc examples/tiny.sv --aig --stats --verify -o tiny_aig.v`):
+1. After `elaborate(*top)` produces `elab`, `main()` branches into `if (args.aig)` instead of `optimize_design()`.
+2. `aig::to_aig(elab)` converts `elab` into an `AigGraph` (`aig_g`), `aig::verify_aig(aig_g)` checks invariants, and `aig::measure_aig(aig_g)` captures `aig_before`.
+3. `aig::optimize_aig(aig_g)` runs the fixpoint loop: `aig_strash` -> `aig_rewrite` -> `aig_dce` -> `aig_balance` -> `aig_sweep` -> `aig_dce`.
+4. `aig::check_aig_vs_graph(elab, aig_g)` verifies equivalence against the elaborated `Graph`, and `write_verilog(aig::from_aig(aig_g))` adapts the optimized AIG back to `lf::Graph` to emit `tiny_aig.v`.
+
 ---
 
 ## 4. Data Structures, Algorithms & Concurrency
@@ -144,6 +166,10 @@ Suppose a user runs:
    - **What it is**: `sweep()` first runs a 256-pattern bit-parallel simulation (`W = 4` `uint64_t`s per node) and hashes each node's 256-bit signature into an open-addressing table (`keys`, `reps`). When two nodes match signatures, `prove(x, y)` computes the union of their structural supports (tracked in a flat `n * K` array) and—if `vars.size() <= K` (default 10)—evaluates all $2^K$ truth-table rows bit-parallelly.
    - **Why chosen over alternatives**: Structural hashing (`strash`) misses functionally equivalent gates with different topologies (e.g., `(a & b) | (a & ~b) == a`), while a full SAT solver adds heavy code/dependency complexity. Filtering with cheap 256-bit random simulation and proving with exact bounded-support bit-parallel truth tables gives exact results for small cones in ~150 lines of C++.
 
+4. **Bit-Packed `Lit` Edges, `AigStrashTable`, and `simulate_aig()`** ([`src/aig/aig_ir.h`](src/aig/aig_ir.h), [`src/aig/aig_builder.cpp`](src/aig/aig_builder.cpp), [`src/aig/aig_ir.cpp`](src/aig/aig_ir.cpp))
+   - **What it is**: Every AIG edge is a `uint32_t Lit` where bit 0 is the complement flag (`l & 1u`) and bits `[31:1]` are the node index (`l >> 1`). `AigStrashTable` is a flat open-addressing table storing `uint32_t` node IDs (reading `(in0, in1)` back from `AigGraph::nodes`). `simulate_aig()` evaluates 64 patterns per `uint64_t` using branchless XOR masks (`(a[w] ^ mask0) & (b[w] ^ mask1)`).
+   - **Why chosen over alternatives**: Storing inversions on edges instead of separate `Not` nodes eliminates ~20–30% of graph nodes, makes `make_not(a)` a zero-cost `a ^ 1u` bit flip, and lets `aig_sweep()` detect complement-equivalent cones (`f == ~g`) with zero extra gates. Branchless XOR masking avoids `if (inv)` branches inside the inner 64-bit simulation loop.
+
 ---
 
 ## 5. Architectural Trade-offs, Why & Effects (Probing Areas)
@@ -155,6 +181,7 @@ Suppose a user runs:
 | **3. Work-Stealing Queue** | **Per-Worker `std::mutex` + `std::deque`** over lock-free Chase-Lev deque (or single global queue) | Tasks are fixed at the start (no dynamic spawning) and coarse-grained (hundreds/thousands of gates per region). | **(+)**: Simple, TSAN-clean, no memory-reclamation/ABA hazards, and no single-queue bottleneck.<br>**(-)**: Slightly higher per-pop overhead if a design has tens of thousands of tiny 1-gate regions. |
 | **4. Equivalence Checking** | **Bit-Parallel Simulation (`<=16` exhaustive, `>16` random)** over a SAT/CEC solver | Keeps the project zero-dependency and fast enough to run `--verify` on 300 fuzz tests in `ctest`. | **(+)**: Instantaneous for small blocks; 64x parallelism per CPU instruction; catches bugs in `elaborate` and `passes`.<br>**(-)**: Above 16 free inputs, it is **probabilistic** (16,384 random patterns), not a mathematical proof—rare corner-case bugs in wide datapaths can slip through. |
 | **5. IR Expressiveness** | **Multi-Op Gate Graph (`Not, And, Or, Xor, Mux`)** over pure AIG (`And` + inverted edges) | Makes IR dumps (`--dump-ir`) and generated Verilog (`write_verilog`) human-readable and avoids an extra technology-mapping step. | **(+)**: Clean, readable netlists and straightforward `Builder` algebraic rules.<br>**(-)**: More opcodes for `Builder` and `passes` to handle; `Not` nodes occupy slots in `Graph::nodes` (though `area` weights them as 0). |
+| **6. AIG Integration** | **Additive Adapter (`to_aig` / `from_aig`) + Single-Threaded `optimize_aig`** over replacing `lf::Graph` or duplicating `flow.cpp` | Protects the existing synthesis engine from regressions while allowing independent AIG experimentation behind `--aig`. | **(+)**: Zero regression risk on `unit`/`equiv`/`qor`; existing writers work via `from_aig()`.<br>**(-)**: Extra `to_aig`/`from_aig` conversion overhead; `--aig` runs single-threaded instead of using `StealPool` region partitioning. |
 
 ---
 
@@ -176,6 +203,10 @@ Suppose a user runs:
      - Above 16 free inputs, `check_equivalence()` only runs `256 * 64 = 16,384` random patterns—meaning a 32-bit comparator bug like `a == 32'hDEADBEEF` would almost certainly pass `--verify`. Similarly, `sweep()` skips any gate whose support exceeds `max_support` (e.g., `mac.sv` cannot merge its two equal outputs).
      - `elaborate.cpp` lowers `*` into a `W`-bit shift-and-add ripple-carry array (`O(W^2)` gates and depth). A 64-bit or 128-bit multiplier in an input file will blow up memory and elaboration time.
    - *How to fix*: Integrate a CDCL SAT solver (e.g., CaDiCaL/MiniSat) with Tseitin encoding for both `sweep` and `check_equivalence` (combinational miter), and replace the ripple-carry multiplier with a Wallace/Dadda tree or Booth multiplier.
+
+4. **Unimplemented AIG Features: Parallel Regions & `--json` Output ([`src/aig/aig_optimizer.cpp`](src/aig/aig_optimizer.cpp), [`src/main.cpp`](src/main.cpp))**
+   - *How it's framed*: Currently, `--aig` runs `optimize_aig()` single-threaded on the whole `AigGraph` and does not emit `--json` stats.
+   - *How to explain fixing it*: Frame this as an intentional MVP boundary—since `AigGraph` follows the exact same topological flat-vector invariant as `lf::Graph`, adding parallel execution is a matter of extracting an `AigRegion` Union-Find partitioner and dispatching `optimize_aig()` across the existing `StealPool` in `src/pool.h`, plus adding an `aig_stats_json()` helper in `main.cpp`.
 
 ---
 
@@ -210,3 +241,12 @@ Suppose a user runs:
 
 10. **Q: Looking at `docs/performance.md`, why does end-to-end speedup plateau around ~2.07x at 16 threads even though the region phase scales 7x?**
     > "Amdahl's law. On `b2000`, the serial stages—`parse` (~32 ms), `elaborate` (~31 ms), `partition` (~17 ms), `merge` (~16 ms), `cleanup` (~7 ms), and `write_verilog` (~26 ms)—add up to roughly 130–150 ms out of ~300 ms at `-j1`. Even if the `regions` phase dropped to 0 ms, you can't beat ~2x total speedup. So the next big wins aren't adding more threads to `StealPool`; they're parallelizing `merge` with prefix-sum offsets, optimizing the lexer to avoid copying token strings, and parsing multiple modules concurrently."
+
+11. **Q: How does `AigStrashTable` work, and why do we canonicalize `(a, b)` before hashing?**
+    > "In `AigBuilder::make_and(a, b)`, we first fold constants and complements (`a & ~a = 0`, `a & a = a`), then swap `a` and `b` if `a > b` so `And(a, b)` and `And(b, a)` share one canonical representation. Then `AigStrashTable` hashes `(a, b)` into a flat `std::vector<uint32_t>` of node IDs using linear probing, reading the actual fanins back from `AigGraph::nodes[id]` on collision—so structural hashing never allocates per gate."
+
+12. **Q: Why pack the complement bit into `Lit` (`(node << 1) | inv`) instead of having an `Op::Not` node like `lf::Graph`?**
+    > "Two big wins: memory and canonicalization. First, `Not` edges cost zero nodes in `AigGraph::nodes`, and `make_not(l)` is just `l ^ 1u`. Second, De Morgan's law turns `OR(a, b)` into `~AND(~a, ~b)`, which means every combinational gate is normalized to a single `AigOp::And` type. That lets `aig_rewrite` and `aig_sweep` match patterns across inverted and non-inverted cones uniformly—for example, `aig_sweep` can merge `f` onto `~g` with zero gates."
+
+13. **Q: How does `check_aig_equivalence()` prove equivalence between two `AigGraph`s (or `check_aig_vs_graph()` against `lf::Graph`), and where are its limits?**
+    > "It aligns primary inputs and flop Q-pins by `(name, bit)` into shared variable slots, treats flop D-pins as extra outputs, and runs `simulate_aig()` 64 patterns at a time using branchless XOR masks for inverted edges. For 16 or fewer free variables, it enumerates all $2^N$ combinations—which is a formal proof. Above 16 variables, it falls back to 16,384 random patterns, so for wide datapaths we'd eventually pair it with a SAT-based miter."
